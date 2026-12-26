@@ -1,0 +1,159 @@
+name: Extract ZIP, Commit and Create Release
+
+on:
+  push:
+    paths:
+      - "*.zip"
+      - "incoming/*.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zip-import-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  import-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check token is configured
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        shell: bash
+        run: |
+          if [ -z "$GH_PAT" ]; then
+            echo "::error::Repository secret GH_PAT is missing. Add a replacement token with Contents and Workflows read/write permissions."
+            exit 1
+          fi
+
+      - name: Checkout repository using GH_PAT
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GH_PAT }}
+
+      - name: Extract ZIP files safely
+        id: extract
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import os
+          import shutil
+          import tempfile
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          archives = sorted(
+              set(Path(".").glob("*.zip")) |
+              (set(Path("incoming").glob("*.zip")) if Path("incoming").exists() else set())
+          )
+          archives = [p for p in archives if p.is_file()]
+
+          if not archives:
+              print("No ZIP files found in repository root or incoming/.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("found=false\n")
+              raise SystemExit(0)
+
+          for archive in archives:
+              print(f"Extracting {archive}")
+              with zipfile.ZipFile(archive) as zf:
+                  entries = [i for i in zf.infolist() if i.filename]
+                  files = [i for i in entries if not i.is_dir()]
+                  if not files:
+                      raise RuntimeError(f"{archive} contains no files.")
+
+                  for info in entries:
+                      path = PurePosixPath(info.filename)
+                      if path.is_absolute() or ".." in path.parts:
+                          raise RuntimeError(f"Unsafe ZIP path: {info.filename}")
+                      mode = (info.external_attr >> 16) & 0o170000
+                      if mode == 0o120000:
+                          raise RuntimeError(f"Symbolic link not allowed: {info.filename}")
+
+                  roots = {PurePosixPath(i.filename).parts[0] for i in files}
+                  candidate = next(iter(roots)) if len(roots) == 1 else None
+                  strip_wrapper = (
+                      candidate is not None
+                      and candidate.casefold() == archive.stem.casefold()
+                      and all(len(PurePosixPath(i.filename).parts) > 1 for i in files)
+                  )
+
+                  with tempfile.TemporaryDirectory() as temp_dir:
+                      temp = Path(temp_dir)
+                      zf.extractall(temp)
+                      source = temp / candidate if strip_wrapper else temp
+
+                      for item in source.rglob("*"):
+                          if not item.is_file():
+                              continue
+                          relative = item.relative_to(source)
+                          destination = Path(*relative.parts)
+                          destination.parent.mkdir(parents=True, exist_ok=True)
+                          shutil.copy2(item, destination)
+
+              print(f"Extraction completed: {archive}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("found=true\n")
+          PY
+
+      - name: Commit and push extracted files
+        id: commit
+        if: steps.extract.outputs.found == 'true'
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+          # Keep source archives out of the extracted-project commit.
+          git reset -- '*.zip' 'incoming/*.zip' 2>/dev/null || true
+
+          if git diff --cached --quiet; then
+            echo "No extracted file changes to commit."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git commit -m "Import extracted project files"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Delete source ZIP archives and push deletion
+        if: steps.extract.outputs.found == 'true'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          archives=( *.zip incoming/*.zip )
+
+          if [ ${#archives[@]} -gt 0 ]; then
+            rm -f -- "${archives[@]}"
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -m "Delete processed ZIP archives"
+              git push origin "HEAD:${GITHUB_REF_NAME}"
+            fi
+          fi
+
+      - name: Create unique tag
+        id: tag
+        if: steps.extract.outputs.found == 'true'
+        shell: bash
+        run: |
+          TAG="import-$(date -u +%Y%m%d-%H%M%S)-${GITHUB_RUN_ID}"
+          git tag "$TAG"
+          git push origin "$TAG"
+          echo "name=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        if: steps.extract.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        shell: bash
+        run: |
+          TAG="${{ steps.tag.outputs.name }}"
+          gh release create "$TAG" \
+            --title "Imported project ${TAG}" \
+            --notes "Uploaded ZIP extracted and committed to the repository. This release points to the imported project commit."
