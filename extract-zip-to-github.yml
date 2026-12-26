@@ -1,0 +1,101 @@
+name: Extract ZIP and Upload Files
+
+on:
+  push:
+    paths:
+      - "incoming/*.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: extract-and-upload
+  cancel-in-progress: false
+
+jobs:
+  extract-and-commit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find and extract ZIP files
+        id: extract
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import os
+          import shutil
+          import tempfile
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          incoming = Path("incoming")
+          archives = sorted(incoming.glob("*.zip")) if incoming.exists() else []
+
+          if not archives:
+              print("No ZIP files found in incoming/. Nothing to do.")
+              raise SystemExit(0)
+
+          for archive in archives:
+              print(f"Extracting: {archive}")
+
+              with zipfile.ZipFile(archive) as zf:
+                  names = [n for n in zf.namelist() if n and not n.endswith("/")]
+                  if not names:
+                      raise RuntimeError(f"{archive} is empty.")
+
+                  # Prevent ZIP path traversal (for example, ../../outside.txt).
+                  for name in zf.namelist():
+                      path = PurePosixPath(name)
+                      if path.is_absolute() or ".." in path.parts:
+                          raise RuntimeError(f"Unsafe path in {archive}: {name}")
+
+                  # If every item is inside one common top-level folder,
+                  # place that folder's contents at the repository root.
+                  first_parts = {PurePosixPath(n).parts[0] for n in names}
+                  strip_root = (
+                      len(first_parts) == 1
+                      and all(len(PurePosixPath(n).parts) > 1 for n in names)
+                  )
+                  common_root = next(iter(first_parts)) if strip_root else None
+
+                  with tempfile.TemporaryDirectory() as temp_dir:
+                      temp = Path(temp_dir)
+                      zf.extractall(temp)
+
+                      source = temp / common_root if common_root else temp
+                      for item in source.iterdir():
+                          destination = Path(item.name)
+                          if item.is_dir():
+                              shutil.copytree(item, destination, dirs_exist_ok=True)
+                          else:
+                              destination.parent.mkdir(parents=True, exist_ok=True)
+                              shutil.copy2(item, destination)
+
+              # Delete the ZIP only after successful extraction.
+              archive.unlink()
+              print(f"Extracted and deleted: {archive}")
+
+          Path(os.environ["GITHUB_OUTPUT"]).write_text("done=true\n")
+          PY
+
+      - name: Commit extracted files to GitHub
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Extract uploaded ZIP and add project files"
+          git push
