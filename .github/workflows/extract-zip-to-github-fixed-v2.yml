@@ -1,0 +1,126 @@
+name: Extract ZIP and Upload Files
+
+on:
+  push:
+    paths:
+      - "*.zip"
+      - "incoming/*.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: extract-and-upload
+  cancel-in-progress: false
+
+jobs:
+  extract-and-commit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Create a repository secret named GH_PAT with permission to push
+          # repository contents AND workflow files.
+          # Uses GH_PAT when configured; otherwise falls back to GITHUB_TOKEN.
+          token: ${{ secrets.GH_PAT || github.token }}
+
+      - name: Find and extract ZIP files
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import shutil
+          import tempfile
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          # Accept ZIPs in the repository root and in incoming/.
+          archives = sorted(
+              set(Path(".").glob("*.zip")) |
+              (set(Path("incoming").glob("*.zip")) if Path("incoming").exists() else set())
+          )
+
+          # Never treat a ZIP inside an extracted temporary directory as input.
+          archives = [p for p in archives if p.is_file()]
+
+          if not archives:
+              print("No ZIP files found in repository root or incoming/.")
+              raise SystemExit(0)
+
+          for archive in archives:
+              print(f"Extracting: {archive}")
+
+              with zipfile.ZipFile(archive) as zf:
+                  members = [n for n in zf.namelist() if n]
+                  files = [n for n in members if not n.endswith("/")]
+                  if not files:
+                      raise RuntimeError(f"{archive} is empty.")
+
+                  # Reject unsafe paths and symbolic links.
+                  for info in zf.infolist():
+                      path = PurePosixPath(info.filename)
+                      if path.is_absolute() or ".." in path.parts:
+                          raise RuntimeError(
+                              f"Unsafe path in {archive}: {info.filename}"
+                          )
+                      mode = (info.external_attr >> 16) & 0o170000
+                      if mode == 0o120000:
+                          raise RuntimeError(
+                              f"Symbolic links are not allowed: {info.filename}"
+                          )
+
+                  # Strip one wrapper folder only when every file is inside it.
+                  first_parts = {PurePosixPath(n).parts[0] for n in files}
+                  strip_root = (
+                      len(first_parts) == 1
+                      and all(len(PurePosixPath(n).parts) > 1 for n in files)
+                  )
+                  common_root = next(iter(first_parts)) if strip_root else None
+
+                  with tempfile.TemporaryDirectory() as temp_dir:
+                      temp = Path(temp_dir)
+                      zf.extractall(temp)
+                      source = temp / common_root if common_root else temp
+
+                      for item in source.iterdir():
+                          destination = Path(item.name)
+                          if item.is_dir():
+                              shutil.copytree(item, destination, dirs_exist_ok=True)
+                          else:
+                              destination.parent.mkdir(parents=True, exist_ok=True)
+                              shutil.copy2(item, destination)
+
+              # Delete only after the entire archive was extracted successfully.
+              archive.unlink()
+              print(f"Extracted and deleted: {archive}")
+
+          PY
+
+      - name: Check workflow-file push permission
+        shell: bash
+        env:
+          HAS_GH_PAT: ${{ secrets.GH_PAT != '' }}
+        run: |
+          if [ "$HAS_GH_PAT" != "true" ] && git status --short | grep -E '(^|/)\.github/workflows/'; then
+            echo "::error::This ZIP contains GitHub Actions workflow files. Add a repository Actions secret named GH_PAT with Contents: Read and write plus Workflows: Read and write, then rerun."
+            exit 1
+          fi
+
+      - name: Commit extracted files to GitHub
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Extract uploaded ZIP and add project files"
+          git push origin HEAD:${GITHUB_REF_NAME}
